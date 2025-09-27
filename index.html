@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Plaza-wise Overdue Optimizer</title>
+<style>
+  body { font-family: Arial, sans-serif; margin: 20px; }
+  textarea { width: 100%; height: 200px; font-family: monospace; }
+  table { border-collapse: collapse; margin-top: 10px; width: 100%; }
+  th, td { border: 1px solid #ccc; padding: 6px; text-align: left; font-size: 13px; }
+  th { background: #eee; }
+  .result { margin-top: 10px; font-size: 1.1em; font-weight: bold; }
+  .negative-row { background-color: #ffcccc; }
+  .budgetBox { margin: 5px 0; }
+  #searchBox { margin-top:10px; padding:5px; width:200px; }
+  h2 { margin-top: 25px; }
+  .dl-btn { margin:8px 0; padding:6px 12px; font-size:13px; }
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+</head>
+<body>
+<h2>📊 Plaza-wise Overdue Optimizer</h2>
+
+<p>Paste your dataset (with headers):<br>
+<code>Plaza_Name    Account_Number    Customer_Name    Overdue    Adjustment Amount    CSE Short</code></p>
+
+<textarea id="dataInput"></textarea><br><br>
+<button onclick="initPlazas()">Parse & Set Budgets</button>
+<button onclick="runOptimizer()">Optimize All Plazas</button>
+<button onclick="downloadAll()">⬇️ Download All Plazas (One File)</button><br><br>
+
+<label> 🔎 Search Plaza: 
+  <input type="text" id="searchBox" list="plazaList" oninput="runOptimizer()" placeholder="Type plaza name...">
+</label>
+<datalist id="plazaList"></datalist>
+
+<div id="budgetInputs"></div>
+
+<!-- Copy-paste budgets -->
+<h3>📋 Paste Budgets</h3>
+<p>Paste plaza budgets (2 columns: Plaza_Name    Budget)</p>
+<textarea id="budgetPaste"></textarea><br>
+<button onclick="applyBudgets()">Apply Budgets</button>
+
+<!-- Summary -->
+<div id="summary"></div>
+<hr>
+<div id="output"></div>
+
+<script>
+let plazaBudgets = {};
+let plazaResults = {};
+let datasetAll = [];
+let summaryData = {};
+let allPlazas = [];
+
+// Parse pasted dataset
+function parseData(raw) {
+    const lines = raw.trim().split("\n");
+    const data = [];
+    for (let i=1;i<lines.length;i++){ 
+        const parts=lines[i].trim().split(/\t+/); 
+        if (parts.length<6) continue;
+        const plaza=parts[0].trim();
+        const account=parts[1].trim();
+        const customer=parts[2].trim();
+        const overdue=parseInt(parts[3].replace(/,/g,''),10)||0;
+        const adjRaw=parseInt(parts[4].replace(/,/g,''),10)||0;
+        const adj=adjRaw<0?0:adjRaw;
+        const cse=parseInt(parts[5].replace(/,/g,''),10)||0;
+        data.push({Plaza:plaza,Account:account,Customer:customer,
+                   Overdue:overdue,RawAdj:adjRaw,Adjustment:adj,CSE:cse});
+    }
+    return data;
+}
+
+// Greedy optimizer
+function maximizeOverdueGreedy(data,budget){
+    let items=data.filter(r=>r.Adjustment>0);
+    items.sort((a,b)=>(b.Overdue/b.Adjustment)-(a.Overdue/a.Adjustment));
+    let chosen=[], used=0, totalOverdue=0;
+    for(const it of items){
+        if(used+it.Adjustment<=budget){
+            chosen.push(it);
+            used+=it.Adjustment;
+            totalOverdue+=it.Overdue;
+        }
+    }
+    return {maxOverdue:totalOverdue,chosen};
+}
+
+// Initialize budgets
+function initPlazas(){
+    datasetAll=parseData(document.getElementById("dataInput").value);
+    if(!datasetAll.length){alert("⚠️ No data found.");return;}
+    allPlazas=[...new Set(datasetAll.map(r=>r.Plaza))];
+
+    let html="<h3>Set Budgets per Plaza</h3>";
+    allPlazas.forEach(p=>{
+        if(plazaBudgets[p]===undefined){ plazaBudgets[p]=15223; }
+        html+=`<div class='budgetBox'>🏢 ${p}: 
+          <input type='number' id='budget_${p}' value='${plazaBudgets[p]}' onchange='updateBudget("${p}")'></div>`;
+    });
+    document.getElementById("budgetInputs").innerHTML=html;
+
+    let dl=document.getElementById("plazaList");
+    dl.innerHTML="";
+    allPlazas.forEach(p=>{
+        let opt=document.createElement("option");
+        opt.value=p;
+        dl.appendChild(opt);
+    });
+}
+
+function updateBudget(p){ 
+    const v=parseInt(document.getElementById("budget_"+p).value,10);
+    plazaBudgets[p]=v||0;
+}
+
+// Apply budgets pasted
+function applyBudgets(){
+    const raw=document.getElementById("budgetPaste").value.trim();
+    const lines=raw.split("\n");
+    let updated=0;
+    lines.forEach(l=>{
+        const parts=l.trim().split(/\s+/);
+        if(parts.length>=2){
+            const plaza=parts.slice(0,parts.length-1).join(" ").trim();
+            const val=parseInt(parts[parts.length-1].replace(/,/g,''),10);
+            if(!isNaN(val)){
+                plazaBudgets[plaza]=val;
+                updated++;
+            }
+        }
+    });
+    initPlazas();
+    alert(`✅ Applied budgets for ${updated} plazas.`);
+}
+
+function runOptimizer(){
+    if(!datasetAll.length){return;}
+    const byPlaza={};
+    datasetAll.forEach(r=>{
+        if(!byPlaza[r.Plaza]) byPlaza[r.Plaza]=[];
+        byPlaza[r.Plaza].push(r);
+    });
+
+    plazaResults={};
+    let htmlOut="";
+    const search=document.getElementById("searchBox").value.toLowerCase();
+
+    let totalAllAdj=0,totalAllOverdue=0,totalAllAcc=0;
+    let totalCSEAdj=0,totalCSEOverdue=0,totalCSEAcc=0;
+
+    for(const plaza in byPlaza){
+        if(search && !plaza.toLowerCase().includes(search)) continue;
+        const dataset=byPlaza[plaza];
+        const budget=plazaBudgets[plaza]||0;
+
+        // Calc-1: All
+        const resultAll=maximizeOverdueGreedy(dataset,budget);
+        let chosenAll=resultAll.chosen.slice();
+        const freebies=dataset.filter(r=>r.RawAdj<0);
+        freebies.forEach(f=>{
+            if(!chosenAll.find(c=>c.Account===f.Account)) chosenAll.push(f);
+        });
+
+        // Calc-2: CSE ≥0
+        const datasetCSE=dataset.filter(r=>r.CSE>=0);
+        const resultCSE=maximizeOverdueGreedy(datasetCSE,budget);
+        let chosenCSE=resultCSE.chosen.slice();
+
+        plazaResults[plaza]={chosenAll,resultAll,chosenCSE,resultCSE};
+
+        totalAllAdj+=chosenAll.reduce((s,x)=>s+x.Adjustment,0);
+        totalAllOverdue+=chosenAll.reduce((s,x)=>s+x.Overdue,0);
+        totalAllAcc+=chosenAll.length;
+
+        totalCSEAdj+=chosenCSE.reduce((s,x)=>s+x.Adjustment,0);
+        totalCSEOverdue+=chosenCSE.reduce((s,x)=>s+x.Overdue,0);
+        totalCSEAcc+=chosenCSE.length;
+
+        htmlOut+=`<h2>🏢 ${plaza}</h2>
+        <div class='result'>✅ Calc-1 (All): Overdue=${resultAll.maxOverdue.toLocaleString()} | Budget=${budget.toLocaleString()}</div>
+        ${genTable(chosenAll,"All Accounts")}
+        <div class='result'>✅ Calc-2 (CSE ≥0): Overdue=${resultCSE.maxOverdue.toLocaleString()} | Budget=${budget.toLocaleString()}</div>
+        ${genTable(chosenCSE,"CSE ≥0 Accounts")}
+        <button class="dl-btn" onclick="downloadPlaza('${plaza}')">⬇️ Download ${plaza}</button>
+        <hr>`;
+    }
+
+    summaryData={totalAllAdj,totalAllOverdue,totalAllAcc,
+                 totalCSEAdj,totalCSEOverdue,totalCSEAcc};
+
+    let sumHtml=`<h2>📊 Grand Summary</h2>
+    <h3>Calc-1 (All Accounts)</h3>
+    <p><b>Overdue:</b> ${totalAllOverdue.toLocaleString()} | 
+       <b>Adj:</b> ${totalAllAdj.toLocaleString()} | 
+       <b>Accounts:</b> ${totalAllAcc}</p>
+    <h3>Calc-2 (CSE ≥0 Accounts)</h3>
+    <p><b>Overdue:</b> ${totalCSEOverdue.toLocaleString()} | 
+       <b>Adj:</b> ${totalCSEAdj.toLocaleString()} | 
+       <b>Accounts:</b> ${totalCSEAcc}</p>`;
+    document.getElementById("summary").innerHTML=sumHtml;
+    document.getElementById("output").innerHTML=htmlOut;
+}
+
+function genTable(arr,title){
+    let totalAdj=0,totalOverdue=0;
+    arr.forEach(r=>{totalAdj+=r.Adjustment;totalOverdue+=r.Overdue;});
+    let html=`<h4>${title}</h4><table>
+    <tr><th>SL</th><th>Account</th><th>Customer</th><th>Overdue</th><th>Adj Counted</th><th>Raw Adj</th><th>CSE</th></tr>`;
+    arr.forEach((r,i)=>{
+        const rowClass=r.CSE<0?"negative-row":"";
+        html+=`<tr class="${rowClass}">
+          <td>${i+1}</td><td>${r.Account}</td><td>${r.Customer}</td>
+          <td>${r.Overdue.toLocaleString()}</td><td>${r.Adjustment.toLocaleString()}</td>
+          <td>${r.RawAdj.toLocaleString()}</td><td>${r.CSE.toLocaleString()}</td></tr>`;
+    });
+    html+=`</table><p><b>Adj Used:</b> ${totalAdj.toLocaleString()} | 
+           <b>Overdue:</b> ${totalOverdue.toLocaleString()} | 
+           <b>Accounts:</b> ${arr.length}</p>`;
+    return html;
+}
+
+// Download single plaza
+function downloadPlaza(plaza){
+    const wb=XLSX.utils.book_new();
+    const res=plazaResults[plaza];
+
+    const ws1=[["SL","Account","Customer","Overdue","Adj Counted","Raw Adj","CSE"]];
+    res.chosenAll.forEach((r,i)=>ws1.push([i+1,r.Account,r.Customer,r.Overdue,r.Adjustment,r.RawAdj,r.CSE]));
+    XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(ws1),"All");
+
+    const ws2=[["SL","Account","Customer","Overdue","Adj Counted","Raw Adj","CSE"]];
+    res.chosenCSE.forEach((r,i)=>ws2.push([i+1,r.Account,r.Customer,r.Overdue,r.Adjustment,r.RawAdj,r.CSE]));
+    XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(ws2),"CSE0");
+
+    XLSX.writeFile(wb, plaza.replace(/[^a-zA-Z0-9]/g,"_")+".xlsx");
+}
+
+// Download all plazas in one file
+function downloadAll(){
+    if(!Object.keys(plazaResults).length){alert("⚠️ Run optimizer first.");return;}
+    const wb=XLSX.utils.book_new();
+    for(const plaza in plazaResults){
+        const res=plazaResults[plaza];
+        const safe=plaza.replace(/[^a-zA-Z0-9]/g,"_").substring(0,25);
+
+        const ws1=[["SL","Account","Customer","Overdue","Adj Counted","Raw Adj","CSE"]];
+        res.chosenAll.forEach((r,i)=>ws1.push([i+1,r.Account,r.Customer,r.Overdue,r.Adjustment,r.RawAdj,r.CSE]));
+        XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(ws1), safe+"_All");
+
+        const ws2=[["SL","Account","Customer","Overdue","Adj Counted","Raw Adj","CSE"]];
+        res.chosenCSE.forEach((r,i)=>ws2.push([i+1,r.Account,r.Customer,r.Overdue,r.Adjustment,r.RawAdj,r.CSE]));
+        XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(ws2), safe+"_CSE0");
+    }
+    XLSX.writeFile(wb,"All_Plazas.xlsx");
+}
+</script>
+</body>
+</html>
